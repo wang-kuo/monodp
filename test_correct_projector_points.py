@@ -3,6 +3,7 @@
 Test script for Task 6 - Full test with camera capture and missing point correction
 """
 
+import argparse
 import sys
 import os
 import time
@@ -23,11 +24,11 @@ LCD_WINDOW_WIDTH = 765
 LCD_WINDOW_HEIGHT = 640
 DISPLAY_WIDTH = 1224
 DISPLAY_HEIGHT = 1024
-NUM_PATCHES_X = 64
-NUM_PATCHES_Y = 64
+NUM_PATCHES_X = 48
+NUM_PATCHES_Y = 48
 
 # Camera settings
-DEFAULT_EXPOSURE = 20000.0
+DEFAULT_EXPOSURE = 30000.0
 DEFAULT_GAIN = 23.0
 
 # Display centers for img1-img4
@@ -244,119 +245,22 @@ def erode_roi(roi_mask, boundary_margin=ROI_BOUNDARY_MARGIN):
     return eroded_mask
 
 # ============== Detection Functions ==============
-def detect_all_points_in_image(image, threshold=50, min_area=100, max_area=400,
+def detect_all_points_in_image(image, roi_mask=None, threshold=50, min_area=100, max_area=400,
                                 sigma1=1.5, sigma2=4.0, dog_threshold=None):
     
-    roi_mask = cv2.imread("debug/roi_mask.png", cv2.IMREAD_GRAYSCALE)
-    roi_mask = erode_roi(roi_mask, boundary_margin=ROI_BOUNDARY_MARGIN)
-    cv2.imwrite("debug/eroded_roi_mask.png", roi_mask)
-
-
     centroids, anno, _ = extract_dots(image, min_area=30, max_area=200, k=1.2)
-    cv2.imwrite("debug/detected_dots.png", anno)
-    filtered_centroids = []
-    for cx, cy in centroids:
-        if roi_mask is not None:
-            h, w = roi_mask.shape
-            if 0 <= int(round(cy)) < h and 0 <= int(round(cx)) < w:
-                if roi_mask[int(round(cy)), int(round(cx))] > 128:
-                    filtered_centroids.append((cx, cy))
-        else:
-            filtered_centroids.append((cx, cy))
+    # cv2.imwrite("debug/detected_dots.png", anno)
+    if roi_mask is not None:
+        filtered_centroids = []
+        for cx, cy in centroids:     
+                h, w = roi_mask.shape
+                if 0 <= int(round(cy)) < h and 0 <= int(round(cx)) < w:
+                    if roi_mask[int(round(cy)), int(round(cx))] > 128:
+                        filtered_centroids.append((cx, cy))
+                filtered_centroids.append((cx, cy))
+    else:
+        filtered_centroids = centroids
     return filtered_centroids
-
-def detect_all_points_in_image_obselete(image, threshold=50, min_area=100, max_area=400,
-                                sigma1=1.5, sigma2=4.0, dog_threshold=None):
-    """Detect all bright points in the image using Difference of Gaussians (DoG).
-
-    Args:
-        image: Grayscale input image
-        threshold: Base threshold for peak detection (used if dog_threshold is None)
-        min_area: Minimum blob area for filtering
-        max_area: Maximum blob area for filtering
-        sigma1: Sigma for the narrow Gaussian (detail)
-        sigma2: Sigma for the wide Gaussian (blur)
-        dog_threshold: Direct threshold for DoG response (auto-computed if None)
-
-    Returns:
-        List of (x, y) subpixel point coordinates
-    """
-    img_float = image.astype(np.float32)
-
-    # Compute kernel sizes (must be odd)
-    ksize1 = int(np.ceil(sigma1 * 3) * 2 + 1)
-    ksize2 = int(np.ceil(sigma2 * 3) * 2 + 1)
-
-    # Apply two Gaussian blurs with different sigmas
-    blur1 = cv2.GaussianBlur(img_float, (ksize1, ksize1), sigma1)
-    blur2 = cv2.GaussianBlur(img_float, (ksize2, ksize2), sigma2)
-
-    # Difference of Gaussians - highlights blob-like structures
-    dog = blur1 - blur2
-
-    # Compute adaptive threshold for DoG response
-    if dog_threshold is None:
-        dog_mean = np.mean(dog)
-        dog_std = np.std(dog)
-        dog_threshold = max(threshold * 0.1, dog_mean + 2.5 * dog_std)
-
-    # Find local maxima using dilation
-    kernel_size = 7
-    dilated = cv2.dilate(dog, np.ones((kernel_size, kernel_size), dtype=np.float32))
-    local_max = (dog == dilated) & (dog > dog_threshold)
-
-    # Get candidate positions
-    candidates_y, candidates_x = np.where(local_max)
-
-    detected_points = []
-    h, w = image.shape
-
-    for cx_init, cy_init in zip(candidates_x, candidates_y):
-        # Define ROI around candidate for refinement
-        pad = 5
-        x1 = max(0, cx_init - pad)
-        y1 = max(0, cy_init - pad)
-        x2 = min(w, cx_init + pad + 1)
-        y2 = min(h, cy_init + pad + 1)
-
-        roi = img_float[y1:y2, x1:x2]
-        roi_h, roi_w = roi.shape
-
-        if roi_h < 3 or roi_w < 3:
-            continue
-
-        # Check blob size using thresholding on ROI
-        roi_thresh = np.percentile(roi, 70)
-        blob_mask = roi > roi_thresh
-        blob_area = np.sum(blob_mask)
-
-        if blob_area < min_area or blob_area > max_area:
-            continue
-
-        # Compute weighted centroid for subpixel accuracy
-        bg = np.percentile(roi, 20)
-        weights = np.maximum(0, roi - bg)
-        total_weight = np.sum(weights)
-
-        if total_weight < 10:
-            continue
-
-        y_idx, x_idx = np.mgrid[0:roi_h, 0:roi_w]
-        cx = np.sum(x_idx * weights) / total_weight + x1
-        cy = np.sum(y_idx * weights) / total_weight + y1
-
-        # Check for duplicates (points too close together)
-        is_duplicate = False
-        for px, py in detected_points:
-            if (cx - px) ** 2 + (cy - py) ** 2 < 25:  # 5 pixel distance
-                is_duplicate = True
-                break
-
-        if not is_duplicate:
-            detected_points.append((cx, cy))
-
-    return detected_points
-
 
 # ============== Data Loading Functions ==============
 def load_projector_dots(csv_path):
@@ -376,7 +280,7 @@ def load_projector_dots(csv_path):
 
 
 def load_origin_dots(csv_path):
-    """Load ground truth camera positions from CSV file"""
+    """Load ground truth camera positions from CSV file as float"""
     dots = []
     with open(csv_path, 'r', encoding='utf-8-sig') as f:
         for line in f:
@@ -385,11 +289,11 @@ def load_origin_dots(csv_path):
                 parts = line.split(',')
                 if len(parts) >= 2:
                     try:
-                        x = int(float(parts[0]))
-                        y = int(float(parts[1]))
+                        x = float(parts[0])
+                        y = float(parts[1])
                         dots.append((x, y))
                     except ValueError:
-                        dots.append((0, 0))
+                        dots.append((0.0, 0.0))
     print(f"Loaded {len(dots)} origin dots from {csv_path}")
     return dots
 
@@ -818,8 +722,8 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
     MAX_ITER = MAX_ITERATIONS
     MAX_STEP = 3.0          # LCD px/iter
     LAMBDA = 8.0            # LM damping (bigger => safer, smaller => faster)
-    ALPHA = 0.1             # step scale
-    LOCK_RADIUS = 50
+    ALPHA = 0.3             # step scale
+    LOCK_RADIUS = 20
     SLEEP_S = 0.08
     PROBE_STEP = 1.0
     JACOBIAN_RECOMPUTE_INTERVAL = 10  # Recompute Jacobian every N iterations
@@ -1179,13 +1083,19 @@ def render_output_image(output_path, corrected, origin_dots, roi_mask, width=LCD
 
 # ============== Main Function ==============
 def main():
+    parser = argparse.ArgumentParser("")
+    parser.add_argument("--pdots", type=str, required=True, help="The path of projectors dots csv.")
+    parser.add_argument("--cdots", type=str, required=True, help="The path of camera dots csv.(Ground truth)." )
+    parser.add_argument('--roi', type=str, default="configs/roi_mask.png", help="The path of effective display region.")
+    parser.add_argument('--outdir', type=str, default="output_projector_points", help="The output directory.")
+    args = parser.parse_args()
+    
     base_dir = os.path.dirname(__file__)
-
     # Default paths
-    projector_csv = os.path.join(base_dir, "debug", "00.csv")
-    origin_csv = os.path.join(base_dir, "point_info", "01_remap_depth030.csv")
-    roi_mask_path = os.path.join(base_dir, "debug", "roi_mask.png")
-    output_dir = os.path.join(base_dir, "output_50")
+    projector_csv = os.path.join(base_dir, args.pdots)
+    origin_csv = os.path.join(base_dir, args.cdots)
+    roi_mask_path = os.path.join(base_dir,  args.roi)
+    output_dir = os.path.join(base_dir, args.outdir)
     os.makedirs(output_dir, exist_ok=True)
 
     print("=" * 60)
@@ -1195,11 +1105,10 @@ def main():
     # Load data
     projector_dots = load_projector_dots(projector_csv)
     origin_dots = load_origin_dots(origin_csv)
-    roi_mask = load_roi_mask(roi_mask_path)
-    roi_mask = erode_roi(roi_mask, ROI_BOUNDARY_MARGIN)
-    roi_mask_valid = erode_roi(roi_mask, ROI_BOUNDARY_MARGIN + 20)
+    roi_mask_valid = load_roi_mask(roi_mask_path)
+    roi_mask_valid = erode_roi(roi_mask_valid, ROI_BOUNDARY_MARGIN + 20)
 
-    if roi_mask is None:
+    if roi_mask_valid is None:
         print("Error: ROI mask is required!")
         return
 
@@ -1210,13 +1119,13 @@ def main():
         return
 
     # Get patches and assign points
-    patches = get_patch_boundaries(roi_mask, NUM_PATCHES_X, NUM_PATCHES_Y)
+    patches = get_patch_boundaries(roi_mask_valid, NUM_PATCHES_X, NUM_PATCHES_Y)
     patch_points = assign_points_to_patches(valid_points, patches)
     batches = create_batches(patch_points)
 
     # Identify missing points
-    valid_indices = set(idx for idx, ox, oy, px, py in valid_points)
-    missing_points = get_missing_target_points(origin_dots, projector_dots, roi_mask, valid_indices)
+    valid_indices = set(idx for idx, _, _, _, _ in valid_points)
+    missing_points = get_missing_target_points(origin_dots, projector_dots, roi_mask_valid, valid_indices)
 
     print(f"\nTotal batches: {len(batches)}")
     print(f"Valid points: {len(valid_points)}")
@@ -1326,25 +1235,25 @@ def main():
     with open(corrected_errors_csv, 'w') as f:
         for idx, (ox, oy) in enumerate(origin_dots):
             # Check if point is in ROI
-            if not is_point_in_roi_with_margin(ox, oy, roi_mask):
+            if not is_point_in_roi_with_margin(ox, oy, roi_mask_valid):
                 # Outside ROI: status = -10
-                f.write(f"{ox},{oy},-1,-1,-10\n")
+                f.write(f"{ox:.6f},{oy:.6f},-1.000000,-1.000000,-10\n")
             elif idx in missing_indices:
                 # Missing point: status = -1
-                f.write(f"{ox},{oy},-1,-1,-1\n")
+                f.write(f"{ox:.6f},{oy:.6f},-1.000000,-1.000000,-1\n")
             elif idx in all_corrected:
                 # Corrected point: check error
                 px, py = all_corrected[idx]
                 error_dist = error_dict.get(idx, 0.0)
                 if error_dist > 1.0:
                     # Error > 1px: status = 0
-                    f.write(f"{ox},{oy},{px:.6f},{py:.6f},0\n")
+                    f.write(f"{ox:.6f},{oy:.6f},{px:.6f},{py:.6f},0\n")
                 else:
                     # Error <= 1px: status = 1
-                    f.write(f"{ox},{oy},{px:.6f},{py:.6f},1\n")
+                    f.write(f"{ox:.6f},{oy:.6f},{px:.6f},{py:.6f},1\n")
             else:
                 # Not in any category but in ROI - treat as missing
-                f.write(f"{ox},{oy},-1,-1,-1\n")
+                f.write(f"{ox:.6f},{oy:.6f},-1.000000,-1.000000,-1\n")
 
     print(f"\nSaved corrected positions with errors to: {corrected_errors_csv}")
     print(f"  Status codes: -10=outside ROI, -1=missing, 0=error>1px, 1=error<=1px")
@@ -1404,79 +1313,159 @@ def main():
     cv2.imshow("Camera", display_marked)
 
     # Save corrected valid points after Step 1
-    valid_csv_path = os.path.join(output_dir, "points_valid_correct.csv")
+    valid_csv_path = os.path.join(output_dir, "step1_valid_corrected.csv")
     with open(valid_csv_path, 'w') as f:
         for idx, ox, oy, _, _ in valid_points:
             px, py = all_corrected[idx]
-            f.write(f"{idx},{ox},{oy},{px:.6f},{py:.6f}\n")
+            f.write(f"{idx},{ox:.6f},{oy:.6f},{px:.6f},{py:.6f}\n")
     print(f"Saved {len(valid_points)} corrected valid points to: {valid_csv_path}")
 
-    print("\nPress 'c' to continue to Step 2, 'q' to quit")
-    while True:
-        key = cv2.waitKey(100) & 0xFF
-        if key == ord('q'):
-            camera.close()
-            cv2.destroyAllWindows()
-            return
-        elif key == ord('c'):
-            break
+    # print("\nPress 'c' to continue to Step 2, 'q' to quit")
+    # while True:
+    #     key = cv2.waitKey(100) & 0xFF
+    #     if key == ord('q'):
+    #         camera.close()
+    #         cv2.destroyAllWindows()
+    #         return
+    #     elif key == ord('c'):
+    #         break
 
-    # ========== STEP 2: Correct missing points one by one ==========
+    # ========== STEP 2: Estimate missing/error points using nearest neighbor interpolation ==========
     print("\n" + "=" * 60)
-    print("STEP 2: Correct Missing Points One by One")
+    print("STEP 2: Estimate Missing/Error Points (Nearest Neighbor Interpolation)")
     print("=" * 60)
 
-    if len(missing_points) > 0:
-        # Use img1 center as initial position for all missing points
-        init_px = LCD_WINDOW_WIDTH / 2
-        init_py = LCD_WINDOW_HEIGHT / 2
-        print(f"Initial projector position for all missing points: ({init_px:.2f}, {init_py:.2f}) [img1 center]")
+    # Build arrays for interpolation
+    cam_coordinates = np.array([(ox, oy) for ox, oy in origin_dots], dtype=np.float64)
+    lcd_coordinates = np.zeros((len(origin_dots), 2), dtype=np.float64)
+    dots_status = np.zeros(len(origin_dots), dtype=np.int64)
 
-        print(f"Processing {len(missing_points)} missing points...")
+    # Fill in the data from Step 1 results
+    for idx, (ox, oy) in enumerate(origin_dots):
+        if not is_point_in_roi_with_margin(ox, oy, roi_mask_valid):
+            dots_status[idx] = -10  # Out of ROI
+            lcd_coordinates[idx] = [-1, -1]
+        elif idx in all_corrected:
+            lcd_coordinates[idx] = all_corrected[idx]
+            error_dist = error_dict.get(idx, 0.0)
+            dots_status[idx] = 1 if error_dist <= 1.0 else 0
+        else:
+            dots_status[idx] = -1  # Missing
+            lcd_coordinates[idx] = [-1, -1]
 
-        for i, (idx, ox, oy) in enumerate(missing_points):
-            print(f"\nPoint {i+1}/{len(missing_points)} (idx={idx}): target=({ox}, {oy})")
+    # Find good points (status=1)
+    good_indices = np.where(dots_status == 1)[0]
+    print(f"Good points for interpolation: {len(good_indices)}")
 
-            # Correct the point
-            corrected_px, corrected_py = correct_single_point(
-                camera, display_mgr, idx, ox, oy, init_px, init_py, selected_img=0
-            )
+    # Find points that need estimation (status=0 or -1)
+    needs_estimation = np.where((dots_status == 0) | (dots_status == -1))[0]
+    print(f"Points needing estimation: {len(needs_estimation)}")
 
-            all_corrected[idx] = (corrected_px, corrected_py)
-            print(f"  Corrected to: ({corrected_px:.2f}, {corrected_py:.2f})")
+    if len(good_indices) >= 3 and len(needs_estimation) > 0:
+        # Estimate positions using nearest neighbor interpolation
+        estimated_points = []  # (idx, ox, oy, est_px, est_py)
 
-            # Update display every 10 points
-            if (i + 1) % 10 == 0 or i == len(missing_points) - 1:
-                frame = camera.get_frame(timeout=300)
-                if frame is not None:
-                    display_img = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-                    cv2.circle(display_img, (int(ox), int(oy)), 8, (0, 255, 0), 2)  # Current point green
-                    display_img = cv2.resize(display_img, (DISPLAY_WIDTH, DISPLAY_HEIGHT))
-                    cv2.putText(display_img, f"Step 2: {i+1}/{len(missing_points)} missing points corrected",
-                               (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-                    cv2.imshow("Camera", display_img)
+        for idx in needs_estimation:
+            coord = cam_coordinates[idx]
+
+            # Find 3 nearest good neighbors
+            dists = np.linalg.norm(cam_coordinates[good_indices] - coord, axis=1)
+            nn_indices = np.argsort(dists)[:3]
+            neighbors = good_indices[nn_indices]
+
+            # Get vectors between neighbors in both coordinate spaces
+            vector_lcd_a = lcd_coordinates[neighbors[0]] - lcd_coordinates[neighbors[1]]
+            vector_cam_a = cam_coordinates[neighbors[0]] - cam_coordinates[neighbors[1]]
+            vector_lcd_b = lcd_coordinates[neighbors[0]] - lcd_coordinates[neighbors[2]]
+            vector_cam_b = cam_coordinates[neighbors[0]] - cam_coordinates[neighbors[2]]
+
+            # Vector from first neighbor to the point we're estimating
+            vector_cam_o = cam_coordinates[idx] - cam_coordinates[neighbors[0]]
+
+            # Represent vector_cam_o as linear combination of vector_cam_a and vector_cam_b
+            A = np.stack([vector_cam_a, vector_cam_b], axis=1)
+
+            try:
+                coeffs = np.linalg.lstsq(A, vector_cam_o, rcond=None)[0]
+                vector_lcd_o = coeffs[0] * vector_lcd_a + coeffs[1] * vector_lcd_b
+
+                # Clamp large correction vectors
+                if np.linalg.norm(vector_lcd_o) > 30:
+                    vector_lcd_o = vector_lcd_o / np.linalg.norm(vector_lcd_o) * 10
+
+                est_lcd = lcd_coordinates[neighbors[0]] + vector_lcd_o
+            except:
+                # Fallback to mean of neighbors
+                est_lcd = np.mean(lcd_coordinates[neighbors], axis=0)
+
+            ox, oy = origin_dots[idx]
+            estimated_points.append((idx, ox, oy, float(est_lcd[0]), float(est_lcd[1])))
+
+        print(f"Estimated {len(estimated_points)} points using nearest neighbor interpolation")
+
+        # ========== STEP 3: Correct estimated points using batch processing ==========
+        print("\n" + "=" * 60)
+        print("STEP 3: Correct Estimated Points (Batch Processing)")
+        print("=" * 60)
+
+        if len(estimated_points) > 0:
+            # Assign estimated points to patches and create batches
+            patch_points_est = assign_points_to_patches(estimated_points, patches)
+            batches_est = create_batches(patch_points_est)
+
+            print(f"Processing {len(batches_est)} batches with {len(estimated_points)} estimated points...")
+
+            step3_errors = []
+            for batch_num, batch in enumerate(batches_est):
+                print(f"\nBatch {batch_num + 1}/{len(batches_est)} ({len(batch)} points)")
+
+                iterations, final_frame, errors = correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img=0)
+                print(f"  Completed in {iterations} iterations")
+
+                if len(errors) > 0:
+                    error_dists = [e[7] for e in errors]
+                    mean_err = np.mean(error_dists)
+                    max_err = np.max(error_dists)
+                    print(f"  Error: mean={mean_err:.2f}px, max={max_err:.2f}px")
+                    step3_errors.extend(errors)
+
+                if final_frame is not None and len(errors) > 0:
+                    vis_image = visualize_error_vectors(final_frame, errors, batch_num + 1, len(batches_est))
+                    display_vis = cv2.resize(vis_image, (DISPLAY_WIDTH, DISPLAY_HEIGHT))
+                    cv2.imshow("Camera", display_vis)
                     cv2.waitKey(1)
 
-        print(f"\nAll {len(missing_points)} missing points corrected!")
-    else:
-        print("No missing points to correct.")
+                time.sleep(0.1)
 
-    # ========== STEP 3: Save outputs and display final result ==========
+            print(f"\nAll {len(batches_est)} batches corrected!")
+
+            # Print Step 3 statistics
+            if len(step3_errors) > 0:
+                step3_dists = [e[7] for e in step3_errors]
+                print(f"\nStep 3 Error Statistics:")
+                print(f"  Total points: {len(step3_errors)}")
+                print(f"  Error distance: mean={np.mean(step3_dists):.3f}px, max={np.max(step3_dists):.3f}px")
+    else:
+        print("No points to estimate or not enough good points for interpolation.")
+
+    # ========== STEP 4: Save outputs ==========
     print("\n" + "=" * 60)
-    print("STEP 3: Save Outputs & Display Final Result")
+    print("STEP 4: Save Outputs & Display Final Result")
     print("=" * 60)
 
-    output_csv = os.path.join(output_dir, "test_corrected_pos_img1.csv")
-    output_img_path = os.path.join(output_dir, "test_corrected_dots_illustrate.png")
+    # Get output filename from origin_csv
+    origin_basename = os.path.splitext(os.path.basename(origin_csv))[0]
+    output_csv_path = os.path.join(output_dir, f"{origin_basename}.csv")
+    output_img_path = os.path.join(output_dir, f"{origin_basename}.png")
 
     # Save corrected CSV
-    save_corrected_csv(output_csv, origin_dots, projector_dots, all_corrected, roi_mask)
+    save_corrected_csv(output_csv_path, origin_dots, projector_dots, all_corrected, roi_mask_valid)
 
     # Render output image
-    output_img = render_output_image(output_img_path, all_corrected, origin_dots, roi_mask)
+    output_img = render_output_image(output_img_path, all_corrected, origin_dots, roi_mask_valid)
 
     # Final statistics
-    total_in_roi = sum(1 for ox, oy in origin_dots if is_point_in_roi_with_margin(ox, oy, roi_mask))
+    total_in_roi = sum(1 for ox, oy in origin_dots if is_point_in_roi_with_margin(ox, oy, roi_mask_valid))
     valid_corrected = len(all_corrected)
 
     print(f"\nFinal Statistics:")
@@ -1493,17 +1482,15 @@ def main():
     time.sleep(0.5)
     final_frame = camera.get_frame(timeout=500)
     if final_frame is not None:
-        # Mark all corrected points with green circles
         final_marked = cv2.cvtColor(final_frame, cv2.COLOR_GRAY2BGR)
         for idx, (px, py) in all_corrected.items():
             ox, oy = origin_dots[idx]
-            cv2.circle(final_marked, (int(ox), int(oy)), 4, (0, 255, 0), 1)  # Green
+            cv2.circle(final_marked, (int(ox), int(oy)), 4, (0, 255, 0), 1)
 
-        final_marked_path = os.path.join(output_dir, "step3_final_result.png")
+        final_marked_path = os.path.join(output_dir, f"{origin_basename}_final.png")
         cv2.imwrite(final_marked_path, final_marked)
         print(f"Saved final result: {final_marked_path}")
 
-        # Display
         display_final = cv2.resize(final_marked, (DISPLAY_WIDTH, DISPLAY_HEIGHT))
         cv2.putText(display_final, f"Final: {valid_corrected} points corrected | Press 'q' to exit",
                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
