@@ -24,8 +24,8 @@ LCD_WINDOW_WIDTH = 765
 LCD_WINDOW_HEIGHT = 640
 DISPLAY_WIDTH = 1224
 DISPLAY_HEIGHT = 1024
-NUM_PATCHES_X = 48
-NUM_PATCHES_Y = 48
+NUM_PATCHES_X = 64
+NUM_PATCHES_Y = 64
 
 # Camera settings
 DEFAULT_EXPOSURE = 20000.0
@@ -554,13 +554,21 @@ def match_detected_to_targets(detected_points, target_positions, threshold=DETEC
 
 
 def lock_batch(camera, display_mgr, batch, proj_positions, target_positions, selected_img=0,
-               max_tries=3, sleep_s=0.08, roi_mask_detect=None):
+               max_tries=3, sleep_s=0.08, roi_mask_detect=None, min_match_ratio=0.9):
     """
     Render batch and detect/match points to targets within DETECTION_MATCH_THRESHOLD.
-    Returns (frame, detected_points, assignment) or (None, None, None) if failed.
-    Only matched points are considered valid.
+    Tries detection 3 times and requires 90% of points to be matched.
+
+    Returns:
+        (frame, detected_points, assignment, missing_indices) or (None, None, None, None) if failed.
+        missing_indices: set of point indices that were not matched (considered missing)
     """
     idx_list = [idx for idx, *_ in batch]
+    required_matches = int(len(batch) * min_match_ratio)
+
+    best_assignment = {}
+    best_frame = None
+    best_detected = None
 
     for attempt in range(max_tries):
         pts = [(proj_positions[idx][0], proj_positions[idx][1]) for idx in idx_list]
@@ -575,16 +583,32 @@ def lock_batch(camera, display_mgr, batch, proj_positions, target_positions, sel
         if len(detected) == 0:
             continue
 
-        # Match to target positions (not last_detected)
+        # Match to target positions
         batch_targets = {idx: target_positions[idx] for idx in idx_list}
         assignment = match_detected_to_targets(detected, batch_targets, DETECTION_MATCH_THRESHOLD)
 
-        print(f"  [Lock] Attempt {attempt+1}/{max_tries}: Detected {len(detected)}, Matched {len(assignment)}/{len(batch)}")
+        match_ratio = len(assignment) / len(batch) if len(batch) > 0 else 0
+        print(f"  [Lock] Attempt {attempt+1}/{max_tries}: Detected {len(detected)}, Matched {len(assignment)}/{len(batch)} ({match_ratio*100:.1f}%)")
 
-        if len(assignment) > 0:
-            return frame, detected, assignment
+        # Keep best result
+        if len(assignment) > len(best_assignment):
+            best_assignment = assignment
+            best_frame = frame
+            best_detected = detected
 
-    return None, None, None
+        # Check if we meet the 90% threshold
+        if len(assignment) >= required_matches:
+            missing_indices = set(idx_list) - set(assignment.keys())
+            return frame, detected, assignment, missing_indices
+
+    # After 3 attempts, check if best result meets threshold
+    if len(best_assignment) >= required_matches:
+        missing_indices = set(idx_list) - set(best_assignment.keys())
+        return best_frame, best_detected, best_assignment, missing_indices
+
+    # Failed to meet 90% threshold
+    print(f"  [Lock] FAILED: Best match {len(best_assignment)}/{len(batch)} < {min_match_ratio*100:.0f}% required")
+    return None, None, None, None
 
 
 def compute_batch_jacobians(camera, display_mgr, active_indices, proj_positions, last_detected,
@@ -677,7 +701,11 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
     Batch correction using per-point Jacobian + damped Gauss-Newton (LM).
 
     Only processes points that have a detected dot within DETECTION_MATCH_THRESHOLD of target.
-    Points without matching detection are considered missing and skipped.
+    Points without matching detection are considered missing and returned for estimation.
+
+    Returns:
+        (iterations, final_frame, errors, missing_indices)
+        missing_indices: set of point indices that were not matched
     """
     # ===== Tunables =====
     MAX_ITER = MAX_ITERATIONS
@@ -701,20 +729,24 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
         target_positions[idx] = (float(ox), float(oy))
         last_detected[idx] = (float(ox), float(oy))
 
-    # ---- Initial detection: find which points have detectable dots near target ----
-    frame0, det0, asg0 = lock_batch(camera, display_mgr, batch, proj_positions, target_positions,
-                                    selected_img=selected_img, max_tries=3, sleep_s=SLEEP_S, roi_mask_detect=roi_mask_detect)
+    # ---- Initial detection: 3 attempts, require 90% match rate ----
+    frame0, det0, asg0, missing_from_lock = lock_batch(
+        camera, display_mgr, batch, proj_positions, target_positions,
+        selected_img=selected_img, max_tries=3, sleep_s=SLEEP_S,
+        roi_mask_detect=roi_mask_detect, min_match_ratio=0.9
+    )
 
-    if frame0 is None or len(asg0) == 0:
-        print("  [Batch] No points matched within threshold. All considered missing.")
-        return 0, None, []
+    if frame0 is None:
+        print("  [Batch] FAILED: Could not achieve 90% match rate. All points considered missing.")
+        missing_indices = set(idx_list)
+        return 0, None, [], missing_indices
 
-    # Only keep matched points - unmatched are missing
+    # Use matched points from lock_batch
     matched_indices = set(asg0.keys())
-    missing_indices = set(idx_list) - matched_indices
+    missing_indices = missing_from_lock if missing_from_lock else set()
 
     if len(missing_indices) > 0:
-        print(f"  [Batch] {len(missing_indices)} points missing (no detection within {DETECTION_MATCH_THRESHOLD}px of target)")
+        print(f"  [Batch] {len(missing_indices)} points missing (will be estimated in Step 2)")
 
     # Update last_detected for matched points
     for idx in matched_indices:
@@ -726,7 +758,7 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
 
     if len(active_indices) == 0:
         print("  [Batch] No active points to optimize.")
-        return 0, None, []
+        return 0, None, [], missing_indices
 
     # ---- Jacobian estimation ----
     print(f"  [Batch] Computing Jacobian for {len(active_indices)} matched points...")
@@ -740,7 +772,7 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
         return 0, None, []
 
     final_frame = frame0.copy()
-    final_errors = []
+    final_errors = {}  # Use dict to accumulate errors by idx
 
     def render_matched_points():
         """Only render points that are matched (active or converged)."""
@@ -835,7 +867,10 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
         if len(newly_converged) > 0:
             print(f"    {len(newly_converged)} points converged, {len(active_indices)} still active")
 
-        final_errors = errs_this_iter
+        # Accumulate errors (update with latest error for each point)
+        for err_tuple in errs_this_iter:
+            idx = err_tuple[0]
+            final_errors[idx] = err_tuple
 
         if (it % 5) == 0:
             print(f"  iter {it+1:3d}: active={len(active_indices)}/{len(matched_indices)}, max_err={max_err:.3f}")
@@ -851,7 +886,9 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
         else:
             all_corrected[idx] = (proj_positions[idx][0], proj_positions[idx][1])
 
-    return it + 1, final_frame, final_errors
+    # Convert final_errors dict to list
+    final_errors_list = list(final_errors.values())
+    return it + 1, final_frame, final_errors_list, missing_indices
 
 def visualize_error_vectors(frame, errors, batch_num, total_batches):
     """Create visualization image with error vectors drawn.
@@ -946,6 +983,12 @@ def render_output_image(output_path, corrected, origin_dots, roi_mask, width=LCD
     print(f"Rendered {valid_count} dots to: {output_path}")
     return img
 
+def dilate_roi(roi_mask, boundary_margin=20):
+    """Dilate ROI mask to allow detections outside ROI by boundary_margin pixels."""
+    kernel_size = boundary_margin * 2 + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    dilated_mask = cv2.dilate(roi_mask, kernel, iterations=1)
+    return dilated_mask
 
 # ============== Main Function ==============
 def main():
@@ -972,8 +1015,8 @@ def main():
     projector_dots = load_projector_dots(projector_csv)
     origin_dots = load_origin_dots(origin_csv)
     roi_mask_origin = load_roi_mask(roi_mask_path)
-    roi_mask_losse = erode_roi(roi_mask_origin, ROI_BOUNDARY_MARGIN)
     roi_mask_valid = erode_roi(roi_mask_origin, ROI_BOUNDARY_MARGIN + 20)
+    roi_mask_losse = dilate_roi(roi_mask_valid, boundary_margin=20)
 
     if roi_mask_valid is None:
         print("Error: ROI mask is required!")
@@ -1046,13 +1089,20 @@ def main():
     print(f"\nProcessing {len(batches)} batches with {len(valid_points)} total valid points...")
 
     all_batch_errors = []  # Collect all errors for final statistics
+    all_missing_indices = set()  # Collect all missing point indices
 
     for batch_num, batch in enumerate(batches):
         print(f"\nBatch {batch_num + 1}/{len(batches)} ({len(batch)} points)")
 
         # Correct all points in this batch
-        iterations, final_frame, errors = correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img=0, roi_mask_detect=roi_mask_losse)
+        iterations, final_frame, errors, batch_missing = correct_batch_points(
+            camera, display_mgr, batch, all_corrected, selected_img=0, roi_mask_detect=roi_mask_losse
+        )
         print(f"  Completed in {iterations} iterations")
+
+        # Track missing points
+        if batch_missing:
+            all_missing_indices.update(batch_missing)
 
         # Print error statistics for this batch
         if len(errors) > 0:
@@ -1070,64 +1120,54 @@ def main():
             cv2.waitKey(1)
         # sleep 0.1s between batches
         time.sleep(0.1)
-    print(f"\nAll {len(batches)} batches corrected!")
+
+    print(f"\nStep 1 completed!")
+    print(f"  Total corrected points: {len(all_corrected)}")
+    print(f"  Missing points from Step 1: {len(all_missing_indices)}")
 
     # Print overall error statistics
     if len(all_batch_errors) > 0:
         all_error_dists = [e[7] for e in all_batch_errors]
         all_error_x = [e[5] for e in all_batch_errors]
         all_error_y = [e[6] for e in all_batch_errors]
-        print(f"\nOverall Error Statistics (Step 1):")
-        print(f"  Total points: {len(all_batch_errors)}")
+        print(f"\n--- Step 1 Error Statistics ---")
+        print(f"  Total points with error data: {len(all_batch_errors)}")
         print(f"  Error distance: mean={np.mean(all_error_dists):.3f}px, std={np.std(all_error_dists):.3f}px")
         print(f"  Error X: mean={np.mean(all_error_x):.3f}px, std={np.std(all_error_x):.3f}px")
         print(f"  Error Y: mean={np.mean(all_error_y):.3f}px, std={np.std(all_error_y):.3f}px")
         print(f"  Max error: {np.max(all_error_dists):.3f}px")
 
-    # Save corrected positions and errors to CSV
-    # Format: origin_x, origin_y, projector_x, projector_y, status
-    # Status: -10 = outside ROI, -1 = missing point, 0 = error > 1px, 1 = error <= 1px
-    corrected_errors_csv = os.path.join(output_dir, "corrected_positions_with_errors.csv")
+        # Error distribution
+        err_lt_03 = sum(1 for e in all_error_dists if e <= 0.3)
+        err_lt_05 = sum(1 for e in all_error_dists if e <= 0.5)
+        err_lt_10 = sum(1 for e in all_error_dists if e <= 1.0)
+        err_gt_10 = sum(1 for e in all_error_dists if e > 1.0)
+        print(f"\n  Error Distribution:")
+        print(f"    error <= 0.3px: {err_lt_03} ({100*err_lt_03/len(all_error_dists):.1f}%)")
+        print(f"    error <= 0.5px: {err_lt_05} ({100*err_lt_05/len(all_error_dists):.1f}%)")
+        print(f"    error <= 1.0px: {err_lt_10} ({100*err_lt_10/len(all_error_dists):.1f}%)")
+        print(f"    error >  1.0px: {err_gt_10} ({100*err_gt_10/len(all_error_dists):.1f}%)")
 
-    # Build error lookup dict from all_batch_errors
+        # Check for points in all_corrected but not in error tracking
+        corrected_indices = set(all_corrected.keys())
+        error_indices = set(e[0] for e in all_batch_errors)
+        missing_error_data = corrected_indices - error_indices
+        if len(missing_error_data) > 0:
+            print(f"\n  WARNING: {len(missing_error_data)} corrected points have no error data!")
+
+    # Build error lookup dict from Step 1 errors
     error_dict = {}
     for e in all_batch_errors:
         idx, detected_x, detected_y, target_x, target_y, error_x, error_y, error_dist = e
         error_dict[idx] = error_dist
 
-    # Build sets for quick lookup
-    valid_indices = set(idx for idx, ox, oy, px, py in valid_points)
-    missing_indices = set(idx for idx, ox, oy in missing_points)
-
-    with open(corrected_errors_csv, 'w') as f:
-        for idx, (ox, oy) in enumerate(origin_dots):
-            # Check if point is in ROI
-            if not is_point_in_roi_with_margin(ox, oy, roi_mask_valid):
-                # Outside ROI: status = -10
-                f.write(f"{ox:.6f},{oy:.6f},-1.000000,-1.000000,-10\n")
-            elif idx in missing_indices:
-                # Missing point: status = -1
-                f.write(f"{ox:.6f},{oy:.6f},-1.000000,-1.000000,-1\n")
-            elif idx in all_corrected:
-                # Corrected point: check error
-                px, py = all_corrected[idx]
-                error_dist = error_dict.get(idx, 0.0)
-                if error_dist > 1.0:
-                    # Error > 1px: status = 0
-                    f.write(f"{ox:.6f},{oy:.6f},{px:.6f},{py:.6f},0\n")
-                else:
-                    # Error <= 1px: status = 1
-                    f.write(f"{ox:.6f},{oy:.6f},{px:.6f},{py:.6f},1\n")
-            else:
-                # Not in any category but in ROI - treat as missing
-                f.write(f"{ox:.6f},{oy:.6f},-1.000000,-1.000000,-1\n")
-
-    print(f"\nSaved corrected positions with errors to: {corrected_errors_csv}")
-    print(f"  Status codes: -10=outside ROI, -1=missing, 0=error>1px, 1=error<=1px")
+    # Combine missing points from initial list and from Step 1 detection
+    missing_indices_combined = set(idx for idx, ox, oy in missing_points)
+    missing_indices_combined.update(all_missing_indices)
 
     # Capture final result and create marked image
-    print("\nCapturing final result...")
-    proj_points = [(all_corrected[idx][0], all_corrected[idx][1]) for idx, _, _, _, _ in valid_points]
+    print("\nCapturing Step 1 result...")
+    proj_points = [(all_corrected[idx][0], all_corrected[idx][1]) for idx, _, _, _, _ in valid_points if idx in all_corrected]
     display_mgr.render_points(proj_points, selected_img=0)
     time.sleep(0.3)
 
@@ -1151,6 +1191,8 @@ def main():
     high_error_count = 0
     low_error_count = 0
     for idx, ox, oy, px, py in valid_points:
+        if idx in missing_indices_combined:
+            continue  # Skip missing points, they'll be drawn as blue
         error_dist = error_lookup.get(idx, 0.0)
         if error_dist > 1.0:
             cv2.circle(marked_image, (int(ox), int(oy)), 5, (0, 255, 0), 2)  # Green for high error
@@ -1159,9 +1201,11 @@ def main():
             cv2.circle(marked_image, (int(ox), int(oy)), 5, (0, 0, 255), 2)  # Red for low error
             low_error_count += 1
 
-    # Draw missing points (BLUE circles)
-    for idx, ox, oy in missing_points:
-        cv2.circle(marked_image, (int(ox), int(oy)), 5, (255, 0, 0), 2)  # Blue
+    # Draw missing points (BLUE circles) - includes both initial missing and detection failures
+    for idx in missing_indices_combined:
+        if idx < len(origin_dots):
+            ox, oy = origin_dots[idx]
+            cv2.circle(marked_image, (int(ox), int(oy)), 5, (255, 0, 0), 2)  # Blue
 
     # Save marked image
     marked_image_path = os.path.join(output_dir, "step1_marked_points.png")
@@ -1169,11 +1213,11 @@ def main():
     print(f"Saved marked image: {marked_image_path}")
     print(f"  RED circles: {low_error_count} points with error <= 1px")
     print(f"  GREEN circles: {high_error_count} points with error > 1px")
-    print(f"  BLUE circles: {len(missing_points)} missing/unmatched points")
+    print(f"  BLUE circles: {len(missing_indices_combined)} missing/unmatched points")
 
     # Display marked image
     display_marked = cv2.resize(marked_image, (DISPLAY_WIDTH, DISPLAY_HEIGHT))
-    cv2.putText(display_marked, f"RED(err<=1px)={low_error_count} | GREEN(err>1px)={high_error_count} | BLUE(missing)={len(missing_points)}",
+    cv2.putText(display_marked, f"RED(err<=1px)={low_error_count} | GREEN(err>1px)={high_error_count} | BLUE(missing)={len(missing_indices_combined)}",
                 (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
     cv2.putText(display_marked, "Press 'c' to continue to Step 2, 'q' to quit",
                 (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
@@ -1183,56 +1227,94 @@ def main():
     valid_csv_path = os.path.join(output_dir, "step1_valid_corrected.csv")
     with open(valid_csv_path, 'w') as f:
         for idx, ox, oy, _, _ in valid_points:
-            px, py = all_corrected[idx]
-            f.write(f"{idx},{ox:.6f},{oy:.6f},{px:.6f},{py:.6f}\n")
-    print(f"Saved {len(valid_points)} corrected valid points to: {valid_csv_path}")
+            if idx in all_corrected:
+                px, py = all_corrected[idx]
+                f.write(f"{idx},{ox:.6f},{oy:.6f},{px:.6f},{py:.6f}\n")
+    corrected_count = sum(1 for idx, *_ in valid_points if idx in all_corrected)
+    print(f"Saved {corrected_count} corrected valid points to: {valid_csv_path}")
 
-    # print("\nPress 'c' to continue to Step 2, 'q' to quit")
-    # while True:
-    #     key = cv2.waitKey(100) & 0xFF
-    #     if key == ord('q'):
-    #         camera.close()
-    #         cv2.destroyAllWindows()
-    #         return
-    #     elif key == ord('c'):
-    #         break
+    print("\nPress 'c' to continue to Step 2, 'q' to quit")
+    while True:
+        key = cv2.waitKey(100) & 0xFF
+        if key == ord('q'):
+            camera.close()
+            cv2.destroyAllWindows()
+            return
+        elif key == ord('c'):
+            break
 
-    # ========== STEP 2: Estimate missing/error points using nearest neighbor interpolation ==========
-    print("\n" + "=" * 60)
-    print("STEP 2: Estimate Missing/Error Points (Nearest Neighbor Interpolation)")
-    print("=" * 60)
+    # ========== REPEAT STEP 2 & 3: Until all points have error < 0.5px ==========
+    FINAL_ERROR_THRESHOLD = 0.5
+    MAX_REPEAT_ITERATIONS = 10
 
-    # Build arrays for interpolation
+    # Build camera coordinates array (fixed)
     cam_coordinates = np.array([(ox, oy) for ox, oy in origin_dots], dtype=np.float64)
-    lcd_coordinates = np.zeros((len(origin_dots), 2), dtype=np.float64)
-    dots_status = np.zeros(len(origin_dots), dtype=np.int64)
 
-    # Fill in the data from Step 1 results
+    # Find all points in ROI that need to be corrected
+    roi_indices = set()
     for idx, (ox, oy) in enumerate(origin_dots):
-        if not is_point_in_roi_with_margin(ox, oy, roi_mask_valid):
-            dots_status[idx] = -10  # Out of ROI
-            lcd_coordinates[idx] = [-1, -1]
-        elif idx in all_corrected:
-            lcd_coordinates[idx] = all_corrected[idx]
-            error_dist = error_dict.get(idx, 0.0)
-            dots_status[idx] = 1 if error_dist <= 1.0 else 0
-        else:
-            dots_status[idx] = -1  # Missing
-            lcd_coordinates[idx] = [-1, -1]
+        if is_point_in_roi_with_margin(ox, oy, roi_mask_valid):
+            roi_indices.add(idx)
 
-    # Find good points (status=1)
-    good_indices = np.where(dots_status == 1)[0]
-    print(f"Good points for interpolation: {len(good_indices)}")
+    print(f"\nTotal points in ROI: {len(roi_indices)}")
 
-    # Find points that need estimation (status=0 or -1)
-    needs_estimation = np.where((dots_status == 0) | (dots_status == -1))[0]
-    print(f"Points needing estimation: {len(needs_estimation)}")
+    for repeat_iter in range(MAX_REPEAT_ITERATIONS):
+        print("\n" + "=" * 60)
+        print(f"ITERATION {repeat_iter + 1}: Estimate & Correct Missing/High-Error Points")
+        print("=" * 60)
 
-    if len(good_indices) >= 3 and len(needs_estimation) > 0:
-        # Estimate positions using nearest neighbor interpolation
-        estimated_points = []  # (idx, ox, oy, est_px, est_py)
+        # Build error dict from current batch errors
+        error_dict = {}
+        for e in all_batch_errors:
+            idx, detected_x, detected_y, target_x, target_y, error_x, error_y, error_dist = e
+            error_dict[idx] = error_dist
 
-        for idx in needs_estimation:
+        # Build LCD coordinates and status arrays
+        lcd_coordinates = np.zeros((len(origin_dots), 2), dtype=np.float64)
+        dots_status = np.zeros(len(origin_dots), dtype=np.int64)
+
+        for idx, (ox, oy) in enumerate(origin_dots):
+            if idx not in roi_indices:
+                dots_status[idx] = -10  # Out of ROI
+                lcd_coordinates[idx] = [-1, -1]
+            elif idx in all_corrected:
+                lcd_coordinates[idx] = all_corrected[idx]
+                err = error_dict.get(idx, float('inf'))
+                dots_status[idx] = 1 if err <= FINAL_ERROR_THRESHOLD else 0
+            else:
+                dots_status[idx] = -1  # Missing
+                lcd_coordinates[idx] = [-1, -1]
+
+        # Find good points (error <= threshold)
+        good_indices = np.where(dots_status == 1)[0]
+
+        # Find points that need work (missing or error > threshold)
+        high_error_indices = np.where(dots_status == 0)[0]
+        missing_data_indices = np.where(dots_status == -1)[0]
+        needs_work = np.where((dots_status == 0) | (dots_status == -1))[0]
+
+        print(f"  Points in ROI: {len(roi_indices)}")
+        print(f"  Points corrected (in all_corrected): {sum(1 for idx in roi_indices if idx in all_corrected)}")
+        print(f"  Points with error data: {sum(1 for idx in roi_indices if idx in error_dict)}")
+        print(f"  Good points (error <= {FINAL_ERROR_THRESHOLD}px): {len(good_indices)}")
+        print(f"  High error points (error > {FINAL_ERROR_THRESHOLD}px): {len(high_error_indices)}")
+        print(f"  Missing/no-data points: {len(missing_data_indices)}")
+        print(f"  Total needing work: {len(needs_work)}")
+
+        # Check if we're done
+        if len(needs_work) == 0:
+            print(f"\n*** ALL {len(good_indices)} points in ROI have error <= {FINAL_ERROR_THRESHOLD}px! ***")
+            break
+
+        if len(good_indices) < 3:
+            print("ERROR: Not enough good points for interpolation!")
+            break
+
+        # ===== STEP 2: Estimate positions using nearest neighbor interpolation =====
+        print(f"\n  [Step 2] Estimating {len(needs_work)} points...")
+        estimated_points = []
+
+        for idx in needs_work:
             coord = cam_coordinates[idx]
 
             # Find 3 nearest good neighbors
@@ -1268,52 +1350,114 @@ def main():
             ox, oy = origin_dots[idx]
             estimated_points.append((idx, ox, oy, float(est_lcd[0]), float(est_lcd[1])))
 
-        print(f"Estimated {len(estimated_points)} points using nearest neighbor interpolation")
+        print(f"  Estimated {len(estimated_points)} points")
 
-        # ========== STEP 3: Correct estimated points using batch processing ==========
-        print("\n" + "=" * 60)
-        print("STEP 3: Correct Estimated Points (Batch Processing)")
-        print("=" * 60)
+        # ===== STEP 3: Correct estimated points using batch processing =====
+        print(f"\n  [Step 3] Correcting estimated points...")
 
-        if len(estimated_points) > 0:
-            # Assign estimated points to patches and create batches
-            patch_points_est = assign_points_to_patches(estimated_points, patches)
-            batches_est = create_batches(patch_points_est)
+        if len(estimated_points) == 0:
+            print("  No points to correct!")
+            continue
 
-            print(f"Processing {len(batches_est)} batches with {len(estimated_points)} estimated points...")
+        # Assign estimated points to patches and create batches
+        patch_points_est = assign_points_to_patches(estimated_points, patches)
+        batches_est = create_batches(patch_points_est)
 
-            step3_errors = []
-            for batch_num, batch in enumerate(batches_est):
-                print(f"\nBatch {batch_num + 1}/{len(batches_est)} ({len(batch)} points)")
+        print(f"  Processing {len(batches_est)} batches with {len(estimated_points)} points...")
 
-                iterations, final_frame, errors = correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img=0, roi_mask_detect=roi_mask_losse)
-                print(f"  Completed in {iterations} iterations")
+        step_errors = []
+        step_missing = set()
 
-                if len(errors) > 0:
-                    error_dists = [e[7] for e in errors]
-                    mean_err = np.mean(error_dists)
-                    max_err = np.max(error_dists)
-                    print(f"  Error: mean={mean_err:.2f}px, max={max_err:.2f}px")
-                    step3_errors.extend(errors)
+        for batch_num, batch in enumerate(batches_est):
+            print(f"\n  Batch {batch_num + 1}/{len(batches_est)} ({len(batch)} points)")
 
-                if final_frame is not None and len(errors) > 0:
-                    vis_image = visualize_error_vectors(final_frame, errors, batch_num + 1, len(batches_est))
-                    display_vis = cv2.resize(vis_image, (DISPLAY_WIDTH, DISPLAY_HEIGHT))
-                    cv2.imshow("Camera", display_vis)
-                    cv2.waitKey(1)
+            iterations, final_frame, errors, batch_missing = correct_batch_points(
+                camera, display_mgr, batch, all_corrected, selected_img=0, roi_mask_detect=roi_mask_losse
+            )
+            print(f"    Completed in {iterations} iterations")
 
-                time.sleep(0.1)
+            if batch_missing:
+                step_missing.update(batch_missing)
 
-            print(f"\nAll {len(batches_est)} batches corrected!")
+            if len(errors) > 0:
+                error_dists = [e[7] for e in errors]
+                mean_err = np.mean(error_dists)
+                max_err = np.max(error_dists)
+                print(f"    Error: mean={mean_err:.2f}px, max={max_err:.2f}px")
+                step_errors.extend(errors)
 
-            # Print Step 3 statistics
-            if len(step3_errors) > 0:
-                step3_dists = [e[7] for e in step3_errors]
-                print(f"\nStep 3 Error Statistics:")
-                print(f"  Total points: {len(step3_errors)}")
-                print(f"  Error distance: mean={np.mean(step3_dists):.3f}px, max={np.max(step3_dists):.3f}px")
+            if final_frame is not None and len(errors) > 0:
+                vis_image = visualize_error_vectors(final_frame, errors, batch_num + 1, len(batches_est))
+                display_vis = cv2.resize(vis_image, (DISPLAY_WIDTH, DISPLAY_HEIGHT))
+                cv2.imshow("Camera", display_vis)
+                cv2.waitKey(1)
+
+            time.sleep(0.1)
+
+        # Update error tracking
+        all_batch_errors = [e for e in all_batch_errors if e[0] not in set(idx for idx, *_ in estimated_points)]
+        all_batch_errors.extend(step_errors)
+        all_missing_indices = step_missing
+
+        # Print iteration statistics
+        if len(step_errors) > 0:
+            step_dists = [e[7] for e in step_errors]
+            converged = sum(1 for d in step_dists if d <= FINAL_ERROR_THRESHOLD)
+            print(f"\n  Iteration {repeat_iter + 1} Statistics:")
+            print(f"    Processed: {len(step_errors)} points")
+            print(f"    Converged (err <= {FINAL_ERROR_THRESHOLD}px): {converged}")
+            print(f"    Still missing: {len(step_missing)}")
+            print(f"    Error: mean={np.mean(step_dists):.3f}px, max={np.max(step_dists):.3f}px")
+
     else:
-        print("No points to estimate or not enough good points for interpolation.")
+        print(f"\n*** Reached maximum iterations ({MAX_REPEAT_ITERATIONS}). Some points may not be fully converged. ***")
+
+    # ========== Post-processing: Mark failed points as (-1, -1) ==========
+    print("\n" + "=" * 60)
+    print("Post-Processing: Identify Failed Points")
+    print("=" * 60)
+
+    # Build final error dict
+    final_error_dict = {}
+    for e in all_batch_errors:
+        idx = e[0]
+        error_dist = e[7]
+        final_error_dict[idx] = error_dist
+
+    # Categorize all ROI points
+    successful_points = set()  # error <= threshold
+    failed_high_error = set()  # corrected but error > threshold
+    failed_missing = set()     # not corrected at all
+
+    for idx in roi_indices:
+        if idx in all_corrected:
+            err = final_error_dict.get(idx, float('inf'))
+            if err <= FINAL_ERROR_THRESHOLD:
+                successful_points.add(idx)
+            else:
+                failed_high_error.add(idx)
+        else:
+            failed_missing.add(idx)
+
+    # Remove failed points from all_corrected (mark as -1, -1)
+    for idx in failed_high_error:
+        del all_corrected[idx]
+    # failed_missing are already not in all_corrected
+
+    print(f"\n--- Final Point Classification ---")
+    print(f"  Total points in ROI: {len(roi_indices)}")
+    print(f"  Successfully corrected (error <= {FINAL_ERROR_THRESHOLD}px): {len(successful_points)}")
+    print(f"  Failed - high error (error > {FINAL_ERROR_THRESHOLD}px): {len(failed_high_error)}")
+    print(f"  Failed - missing/undetected: {len(failed_missing)}")
+    print(f"  Total failed: {len(failed_high_error) + len(failed_missing)}")
+
+    if len(failed_high_error) > 0:
+        failed_errors = [final_error_dict[idx] for idx in failed_high_error if idx in final_error_dict]
+        if len(failed_errors) > 0:
+            print(f"\n  High-error points statistics:")
+            print(f"    Count: {len(failed_errors)}")
+            print(f"    Error range: {min(failed_errors):.3f}px - {max(failed_errors):.3f}px")
+            print(f"    Mean error: {np.mean(failed_errors):.3f}px")
 
     # ========== STEP 4: Save outputs ==========
     print("\n" + "=" * 60)
@@ -1325,21 +1469,23 @@ def main():
     output_csv_path = os.path.join(output_dir, f"{origin_basename}.csv")
     output_img_path = os.path.join(output_dir, f"{origin_basename}.png")
 
-    # Save corrected CSV
+    # Save corrected CSV (failed points will be -1, -1)
     save_corrected_csv(output_csv_path, origin_dots, projector_dots, all_corrected, roi_mask_valid)
 
-    # Render output image
+    # Render output image (only successful points)
     output_img = render_output_image(output_img_path, all_corrected, origin_dots, roi_mask_valid)
 
     # Final statistics
-    total_in_roi = sum(1 for ox, oy in origin_dots if is_point_in_roi_with_margin(ox, oy, roi_mask_valid))
+    total_in_roi = len(roi_indices)
     valid_corrected = len(all_corrected)
+    success_rate = 100 * valid_corrected / total_in_roi if total_in_roi > 0 else 0
 
-    print(f"\nFinal Statistics:")
+    print(f"\n========== FINAL STATISTICS ==========")
     print(f"  Total origin dots: {len(origin_dots)}")
     print(f"  Dots in ROI: {total_in_roi}")
-    print(f"  Valid corrected: {valid_corrected}")
-    print(f"  Coverage: {valid_corrected}/{total_in_roi} ({100*valid_corrected/total_in_roi:.1f}%)")
+    print(f"  Successfully corrected: {valid_corrected}")
+    print(f"  Failed (marked as -1,-1): {total_in_roi - valid_corrected}")
+    print(f"  Success rate: {success_rate:.1f}%")
 
     # Display final result on projector
     print("\nDisplaying final corrected points on projector...")
@@ -1350,17 +1496,32 @@ def main():
     final_frame = camera.get_frame(timeout=500)
     if final_frame is not None:
         final_marked = cv2.cvtColor(final_frame, cv2.COLOR_GRAY2BGR)
-        for idx, (px, py) in all_corrected.items():
+
+        # Draw successful points (GREEN)
+        for idx in successful_points:
             ox, oy = origin_dots[idx]
-            cv2.circle(final_marked, (int(ox), int(oy)), 4, (0, 255, 0), 1)
+            cv2.circle(final_marked, (int(ox), int(oy)), 4, (0, 255, 0), 2)
+
+        # Draw failed high-error points (RED)
+        for idx in failed_high_error:
+            ox, oy = origin_dots[idx]
+            cv2.circle(final_marked, (int(ox), int(oy)), 4, (0, 0, 255), 2)
+
+        # Draw failed missing points (BLUE)
+        for idx in failed_missing:
+            ox, oy = origin_dots[idx]
+            cv2.circle(final_marked, (int(ox), int(oy)), 4, (255, 0, 0), 2)
 
         final_marked_path = os.path.join(output_dir, f"{origin_basename}_final.png")
         cv2.imwrite(final_marked_path, final_marked)
         print(f"Saved final result: {final_marked_path}")
+        print(f"  GREEN: {len(successful_points)} successful points")
+        print(f"  RED: {len(failed_high_error)} high-error points")
+        print(f"  BLUE: {len(failed_missing)} missing points")
 
         display_final = cv2.resize(final_marked, (DISPLAY_WIDTH, DISPLAY_HEIGHT))
-        cv2.putText(display_final, f"Final: {valid_corrected} points corrected | Press 'q' to exit",
-                   (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+        cv2.putText(display_final, f"GREEN={len(successful_points)} | RED={len(failed_high_error)} | BLUE={len(failed_missing)} | Press 'q' to exit",
+                   (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
         cv2.imshow("Camera", display_final)
 
     print("\nPress 'q' to exit, '1-4' to switch display position")
