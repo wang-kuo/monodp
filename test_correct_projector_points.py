@@ -255,12 +255,11 @@ def detect_all_points_in_image(image, roi_mask=None, threshold=50, min_area=100,
     # cv2.imwrite("debug/detected_dots.png", anno)
     if roi_mask is not None:
         filtered_centroids = []
-        for cx, cy in centroids:     
-                h, w = roi_mask.shape
-                if 0 <= int(round(cy)) < h and 0 <= int(round(cx)) < w:
-                    if roi_mask[int(round(cy)), int(round(cx))] > 128:
-                        filtered_centroids.append((cx, cy))
-                filtered_centroids.append((cx, cy))
+        h, w = roi_mask.shape
+        for cx, cy in centroids:
+            if 0 <= int(round(cy)) < h and 0 <= int(round(cx)) < w:
+                if roi_mask[int(round(cy)), int(round(cx))] > 128:
+                    filtered_centroids.append((cx, cy))
     else:
         filtered_centroids = centroids
     return filtered_centroids
@@ -551,9 +550,11 @@ def match_detected_to_targets(detected_points, target_positions, threshold=DETEC
         used_j.add(j)
         assignment[idx] = j
 
+    return assignment
 
-def lock_batch(camera, display_mgr, batch, proj_positions, last_detected, selected_img=0,
-               max_tries=3, radius_seq=(40,), sleep_s=0.08):
+
+def lock_batch(camera, display_mgr, batch, proj_positions, target_positions, selected_img=0,
+               max_tries=3, sleep_s=0.08, roi_mask_detect=None):
     """
     Render batch and detect/match points to targets within DETECTION_MATCH_THRESHOLD.
     Returns (frame, detected_points, assignment) or (None, None, None) if failed.
@@ -570,7 +571,7 @@ def lock_batch(camera, display_mgr, batch, proj_positions, last_detected, select
         if frame is None:
             continue
 
-        detected = detect_all_points_in_image(frame)
+        detected = detect_all_points_in_image(frame, roi_mask=roi_mask_detect)
         if len(detected) == 0:
             continue
 
@@ -587,7 +588,7 @@ def lock_batch(camera, display_mgr, batch, proj_positions, last_detected, select
 
 
 def compute_batch_jacobians(camera, display_mgr, active_indices, proj_positions, last_detected,
-                            converged_positions, selected_img=0, probe_step=1.0, lock_radius=50, sleep_s=0.08):
+                            converged_positions, selected_img=0, probe_step=1.0, lock_radius=20, sleep_s=0.08, roi_mask_detect=None):
     """
     Estimate Jacobian J_i (2x2) for each active point using central differences.
     Matches detected points to last_detected positions within lock_radius.
@@ -609,25 +610,25 @@ def compute_batch_jacobians(camera, display_mgr, active_indices, proj_positions,
     frame_px = render_with_offset(probe_step, 0.0)
     if frame_px is None:
         return None
-    det_px = detect_all_points_in_image(frame_px)
+    det_px = detect_all_points_in_image(frame_px, roi_mask=roi_mask_detect)
     asg_px = match_detected_to_targets(det_px, last_detected, lock_radius)
 
     frame_nx = render_with_offset(-probe_step, 0.0)
     if frame_nx is None:
         return None
-    det_nx = detect_all_points_in_image(frame_nx)
+    det_nx = detect_all_points_in_image(frame_nx, roi_mask=roi_mask_detect)
     asg_nx = match_detected_to_targets(det_nx, last_detected, lock_radius)
 
     frame_py = render_with_offset(0.0, probe_step)
     if frame_py is None:
         return None
-    det_py = detect_all_points_in_image(frame_py)
+    det_py = detect_all_points_in_image(frame_py, roi_mask=roi_mask_detect)
     asg_py = match_detected_to_targets(det_py, last_detected, lock_radius)
 
     frame_ny = render_with_offset(0.0, -probe_step)
     if frame_ny is None:
         return None
-    det_ny = detect_all_points_in_image(frame_ny)
+    det_ny = detect_all_points_in_image(frame_ny, roi_mask=roi_mask_detect)
     asg_ny = match_detected_to_targets(det_ny, last_detected, lock_radius)
 
     jac = {}
@@ -671,7 +672,7 @@ def compute_batch_jacobians(camera, display_mgr, active_indices, proj_positions,
     print(f"  [Jacobian] computed for {len(jac)} points")
     return jac
 
-def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img=0):
+def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img=0, roi_mask_detect=None):
     """
     Batch correction using per-point Jacobian + damped Gauss-Newton (LM).
 
@@ -702,7 +703,7 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
 
     # ---- Initial detection: find which points have detectable dots near target ----
     frame0, det0, asg0 = lock_batch(camera, display_mgr, batch, proj_positions, target_positions,
-                                    selected_img=selected_img, max_tries=3, sleep_s=SLEEP_S)
+                                    selected_img=selected_img, max_tries=3, sleep_s=SLEEP_S, roi_mask_detect=roi_mask_detect)
 
     if frame0 is None or len(asg0) == 0:
         print("  [Batch] No points matched within threshold. All considered missing.")
@@ -731,7 +732,7 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
     print(f"  [Batch] Computing Jacobian for {len(active_indices)} matched points...")
     jac = compute_batch_jacobians(camera, display_mgr, list(active_indices), proj_positions, last_detected,
                                   converged_positions, selected_img=selected_img, probe_step=PROBE_STEP,
-                                  lock_radius=DETECTION_MATCH_THRESHOLD, sleep_s=SLEEP_S)
+                                  lock_radius=DETECTION_MATCH_THRESHOLD, sleep_s=SLEEP_S, roi_mask_detect=roi_mask_detect)
     if jac is None or len(jac) == 0:
         print("  [Batch] Jacobian estimation failed.")
         for idx in matched_indices:
@@ -763,7 +764,7 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
             print(f"  [Batch] Recomputing Jacobian at iter {it+1}...")
             new_jac = compute_batch_jacobians(camera, display_mgr, list(active_indices), proj_positions, last_detected,
                                               converged_positions, selected_img=selected_img, probe_step=PROBE_STEP,
-                                              lock_radius=LOCK_RADIUS, sleep_s=SLEEP_S)
+                                              lock_radius=DETECTION_MATCH_THRESHOLD, sleep_s=SLEEP_S, roi_mask_detect=roi_mask_detect)
             if new_jac is not None and len(new_jac) > 0:
                 jac.update(new_jac)
 
@@ -772,7 +773,7 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
             print(f"  [Batch] Frame capture failed at iter {it+1}.")
             break
 
-        detected = detect_all_points_in_image(frame)
+        detected = detect_all_points_in_image(frame, roi_mask=roi_mask_detect)
         if len(detected) == 0:
             continue
 
@@ -970,8 +971,9 @@ def main():
     # Load data
     projector_dots = load_projector_dots(projector_csv)
     origin_dots = load_origin_dots(origin_csv)
-    roi_mask_valid = load_roi_mask(roi_mask_path)
-    roi_mask_valid = erode_roi(roi_mask_valid, ROI_BOUNDARY_MARGIN + 20)
+    roi_mask_origin = load_roi_mask(roi_mask_path)
+    roi_mask_losse = erode_roi(roi_mask_origin, ROI_BOUNDARY_MARGIN)
+    roi_mask_valid = erode_roi(roi_mask_origin, ROI_BOUNDARY_MARGIN + 20)
 
     if roi_mask_valid is None:
         print("Error: ROI mask is required!")
@@ -1049,7 +1051,7 @@ def main():
         print(f"\nBatch {batch_num + 1}/{len(batches)} ({len(batch)} points)")
 
         # Correct all points in this batch
-        iterations, final_frame, errors = correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img=0)
+        iterations, final_frame, errors = correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img=0, roi_mask_detect=roi_mask_losse)
         print(f"  Completed in {iterations} iterations")
 
         # Print error statistics for this batch
@@ -1284,7 +1286,7 @@ def main():
             for batch_num, batch in enumerate(batches_est):
                 print(f"\nBatch {batch_num + 1}/{len(batches_est)} ({len(batch)} points)")
 
-                iterations, final_frame, errors = correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img=0)
+                iterations, final_frame, errors = correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img=0, roi_mask_detect=roi_mask_losse)
                 print(f"  Completed in {iterations} iterations")
 
                 if len(errors) > 0:
