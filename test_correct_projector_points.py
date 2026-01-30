@@ -28,7 +28,7 @@ NUM_PATCHES_X = 48
 NUM_PATCHES_Y = 48
 
 # Camera settings
-DEFAULT_EXPOSURE = 30000.0
+DEFAULT_EXPOSURE = 20000.0
 DEFAULT_GAIN = 23.0
 
 # Display centers for img1-img4
@@ -43,6 +43,9 @@ CONVERGENCE_THRESHOLD = 0.5
 
 # ROI boundary margin (exclude points within this distance from ROI edge)
 ROI_BOUNDARY_MARGIN = 20
+
+# Detection matching threshold - if no detected dot within this distance from target, consider missing
+DETECTION_MATCH_THRESHOLD = 20
 
 # Camera screen position in camera coordinates
 SCREEN_TOP_LEFT_X = 413
@@ -511,57 +514,54 @@ def create_batches(patch_points, num_x=NUM_PATCHES_X, num_y=NUM_PATCHES_Y):
     return batches
 
 
-def _assign_one_to_one(idx_list, detected_pts, last_pos_dict, radius):
-    """Greedy one-to-one assignment within gating radius.
+def match_detected_to_targets(detected_points, target_positions, threshold=DETECTION_MATCH_THRESHOLD):
+    """
+    Match detected points to target positions within threshold distance.
+
+    Args:
+        detected_points: list of (x, y) detected points
+        target_positions: dict idx -> (tx, ty) target camera positions
+        threshold: maximum distance to consider a match
 
     Returns:
-        assignment: dict mapping idx -> detected point index (empty dict if no detections)
-        mean_dx: mean x displacement (0.0 if no matches)
-        mean_dy: mean y displacement (0.0 if no matches)
+        assignment: dict mapping idx -> detected point index
     """
-    if detected_pts is None or len(detected_pts) == 0:
-        return {}, 0.0, 0.0
+    if detected_points is None or len(detected_points) == 0:
+        return {}
 
-    det = np.asarray(detected_pts, dtype=np.float32)  # (N,2)
+    det = np.asarray(detected_points, dtype=np.float32)
     pairs = []
-    umatched_idx = set()
-    mean_dx = 0
-    mean_dy = 0
-    for idx in idx_list:
-        lx, ly = last_pos_dict[idx]
-        dx = det[:, 0] - lx
-        dy = det[:, 1] - ly
+
+    for idx, (tx, ty) in target_positions.items():
+        dx = det[:, 0] - tx
+        dy = det[:, 1] - ty
         dist = np.sqrt(dx * dx + dy * dy)
-        cand = np.where(dist <= radius)[0]
+        cand = np.where(dist <= threshold)[0]
         for j in cand:
             pairs.append((float(dist[j]), idx, int(j)))
 
     pairs.sort(key=lambda t: t[0])
     used_idx, used_j = set(), set()
     assignment = {}
+
     for dist, idx, j in pairs:
         if idx in used_idx or j in used_j:
             continue
         used_idx.add(idx)
         used_j.add(j)
-        mean_dx += det[j][0] - last_pos_dict[idx][0]
-        mean_dy += det[j][1] - last_pos_dict[idx][1]
         assignment[idx] = j
-    mean_dx /= len(used_idx) if len(used_idx) > 0 else 1
-    mean_dy /= len(used_idx) if len(used_idx) > 0 else 1
-    return assignment, mean_dx, mean_dy 
 
 
 def lock_batch(camera, display_mgr, batch, proj_positions, last_detected, selected_img=0,
                max_tries=3, radius_seq=(40,), sleep_s=0.08):
     """
-    Ensure every point in batch is detected and matched (one-to-one) before optimization.
+    Render batch and detect/match points to targets within DETECTION_MATCH_THRESHOLD.
     Returns (frame, detected_points, assignment) or (None, None, None) if failed.
+    Only matched points are considered valid.
     """
     idx_list = [idx for idx, *_ in batch]
 
     for attempt in range(max_tries):
-        # render current batch
         pts = [(proj_positions[idx][0], proj_positions[idx][1]) for idx in idx_list]
         display_mgr.render_points(pts, selected_img)
         time.sleep(sleep_s)
@@ -573,16 +573,14 @@ def lock_batch(camera, display_mgr, batch, proj_positions, last_detected, select
         detected = detect_all_points_in_image(frame)
         if len(detected) == 0:
             continue
-        print(f"  [Lock] Attempt {attempt+1}/{max_tries}: Detected {len(detected)} points")
-        # progressively loosen radius
-        radius = radius_seq[0]
-        assignment, _, _= _assign_one_to_one(idx_list, detected, last_detected, radius)
-        
-        if len(assignment) == len(batch):
-            # update last_detected to lock state
-            for idx in idx_list:
-                j = assignment[idx]
-                last_detected[idx] = (float(detected[j][0]), float(detected[j][1]))
+
+        # Match to target positions (not last_detected)
+        batch_targets = {idx: target_positions[idx] for idx in idx_list}
+        assignment = match_detected_to_targets(detected, batch_targets, DETECTION_MATCH_THRESHOLD)
+
+        print(f"  [Lock] Attempt {attempt+1}/{max_tries}: Detected {len(detected)}, Matched {len(assignment)}/{len(batch)}")
+
+        if len(assignment) > 0:
             return frame, detected, assignment
 
     return None, None, None
@@ -591,147 +589,108 @@ def lock_batch(camera, display_mgr, batch, proj_positions, last_detected, select
 def compute_batch_jacobians(camera, display_mgr, active_indices, proj_positions, last_detected,
                             converged_positions, selected_img=0, probe_step=1.0, lock_radius=50, sleep_s=0.08):
     """
-    For each point i, estimate Jacobian J_i (2x2) where:
-      [d_cam_x, d_cam_y]^T ≈ J_i * [d_lcd_x, d_lcd_y]^T
-    using central differences (+1, -1 steps) for better accuracy.
-
-    Args:
-        active_indices: list of point indices that are still being optimized
-        proj_positions: dict idx -> [px, py] current projector positions
-        last_detected: dict idx -> (cx, cy) last detected camera positions
-        converged_positions: dict idx -> (px, py) positions of converged points (rendered but not matched)
-
-    Returns dict: idx -> J (2x2 matrix)
+    Estimate Jacobian J_i (2x2) for each active point using central differences.
+    Matches detected points to last_detected positions within lock_radius.
     """
     if len(active_indices) == 0:
         return {}
 
-    # helper: render all points (converged + active with offset)
     def render_with_offset(dx, dy):
         pts = []
-        # Add converged points (fixed positions)
         for idx, (px, py) in converged_positions.items():
             pts.append((px, py))
-        # Add active points with offset
         for idx in active_indices:
             pts.append((proj_positions[idx][0] + dx, proj_positions[idx][1] + dy))
         display_mgr.render_points(pts, selected_img)
         time.sleep(sleep_s)
         return camera.get_frame(timeout=300)
 
-    # +x probe
+    # Probe in 4 directions
     frame_px = render_with_offset(probe_step, 0.0)
     if frame_px is None:
         return None
     det_px = detect_all_points_in_image(frame_px)
-    asg_px, _, _ = _assign_one_to_one(active_indices, det_px, last_detected, radius=lock_radius)
+    asg_px = match_detected_to_targets(det_px, last_detected, lock_radius)
 
-    # -x probe
     frame_nx = render_with_offset(-probe_step, 0.0)
     if frame_nx is None:
         return None
     det_nx = detect_all_points_in_image(frame_nx)
-    asg_nx, _, _ = _assign_one_to_one(active_indices, det_nx, last_detected, radius=lock_radius)
+    asg_nx = match_detected_to_targets(det_nx, last_detected, lock_radius)
 
-    # +y probe
     frame_py = render_with_offset(0.0, probe_step)
     if frame_py is None:
         return None
     det_py = detect_all_points_in_image(frame_py)
-    asg_py, _, _ = _assign_one_to_one(active_indices, det_py, last_detected, radius=lock_radius)
+    asg_py = match_detected_to_targets(det_py, last_detected, lock_radius)
 
-    # -y probe
     frame_ny = render_with_offset(0.0, -probe_step)
     if frame_ny is None:
         return None
     det_ny = detect_all_points_in_image(frame_ny)
-    asg_ny, _, _ = _assign_one_to_one(active_indices, det_ny, last_detected, radius=lock_radius)
+    asg_ny = match_detected_to_targets(det_ny, last_detected, lock_radius)
 
-    # Compute Jacobian using central differences: (f(x+h) - f(x-h)) / (2h)
     jac = {}
     for idx in active_indices:
-        # dcam/dlcd_x using central difference
+        # dcam/dlcd_x
         if idx in asg_px and idx in asg_nx:
-            cx_p = float(det_px[asg_px[idx]][0])
-            cy_p = float(det_px[asg_px[idx]][1])
-            cx_n = float(det_nx[asg_nx[idx]][0])
-            cy_n = float(det_nx[asg_nx[idx]][1])
+            cx_p, cy_p = det_px[asg_px[idx]][0], det_px[asg_px[idx]][1]
+            cx_n, cy_n = det_nx[asg_nx[idx]][0], det_nx[asg_nx[idx]][1]
             dcam_dx = np.array([(cx_p - cx_n) / (2 * probe_step),
                                 (cy_p - cy_n) / (2 * probe_step)], dtype=np.float32)
         elif idx in asg_px:
-            # Fallback to forward difference
             cx0, cy0 = last_detected[idx]
-            cx_p = float(det_px[asg_px[idx]][0])
-            cy_p = float(det_px[asg_px[idx]][1])
-            dcam_dx = np.array([(cx_p - cx0) / probe_step,
-                                (cy_p - cy0) / probe_step], dtype=np.float32)
+            cx_p, cy_p = det_px[asg_px[idx]][0], det_px[asg_px[idx]][1]
+            dcam_dx = np.array([(cx_p - cx0) / probe_step, (cy_p - cy0) / probe_step], dtype=np.float32)
         elif idx in asg_nx:
-            # Fallback to backward difference
             cx0, cy0 = last_detected[idx]
-            cx_n = float(det_nx[asg_nx[idx]][0])
-            cy_n = float(det_nx[asg_nx[idx]][1])
-            dcam_dx = np.array([(cx0 - cx_n) / probe_step,
-                                (cy0 - cy_n) / probe_step], dtype=np.float32)
+            cx_n, cy_n = det_nx[asg_nx[idx]][0], det_nx[asg_nx[idx]][1]
+            dcam_dx = np.array([(cx0 - cx_n) / probe_step, (cy0 - cy_n) / probe_step], dtype=np.float32)
         else:
-            # Use default approximation (identity-like)
             dcam_dx = np.array([1.0, 0.0], dtype=np.float32)
 
-        # dcam/dlcd_y using central difference
+        # dcam/dlcd_y
         if idx in asg_py and idx in asg_ny:
-            cx_p = float(det_py[asg_py[idx]][0])
-            cy_p = float(det_py[asg_py[idx]][1])
-            cx_n = float(det_ny[asg_ny[idx]][0])
-            cy_n = float(det_ny[asg_ny[idx]][1])
+            cx_p, cy_p = det_py[asg_py[idx]][0], det_py[asg_py[idx]][1]
+            cx_n, cy_n = det_ny[asg_ny[idx]][0], det_ny[asg_ny[idx]][1]
             dcam_dy = np.array([(cx_p - cx_n) / (2 * probe_step),
                                 (cy_p - cy_n) / (2 * probe_step)], dtype=np.float32)
         elif idx in asg_py:
             cx0, cy0 = last_detected[idx]
-            cx_p = float(det_py[asg_py[idx]][0])
-            cy_p = float(det_py[asg_py[idx]][1])
-            dcam_dy = np.array([(cx_p - cx0) / probe_step,
-                                (cy_p - cy0) / probe_step], dtype=np.float32)
+            cx_p, cy_p = det_py[asg_py[idx]][0], det_py[asg_py[idx]][1]
+            dcam_dy = np.array([(cx_p - cx0) / probe_step, (cy_p - cy0) / probe_step], dtype=np.float32)
         elif idx in asg_ny:
             cx0, cy0 = last_detected[idx]
-            cx_n = float(det_ny[asg_ny[idx]][0])
-            cy_n = float(det_ny[asg_ny[idx]][1])
-            dcam_dy = np.array([(cx0 - cx_n) / probe_step,
-                                (cy0 - cy_n) / probe_step], dtype=np.float32)
+            cx_n, cy_n = det_ny[asg_ny[idx]][0], det_ny[asg_ny[idx]][1]
+            dcam_dy = np.array([(cx0 - cx_n) / probe_step, (cy0 - cy_n) / probe_step], dtype=np.float32)
         else:
             dcam_dy = np.array([0.0, 1.0], dtype=np.float32)
 
-        # J is 2x2 where columns are dcam/dlcd_x and dcam/dlcd_y
-        J = np.column_stack([dcam_dx, dcam_dy])
-        jac[idx] = J
+        jac[idx] = np.column_stack([dcam_dx, dcam_dy])
 
-    print(f"  [Jacobian] computed for {len(jac)} active points using central differences (+1/-1)")
-
+    print(f"  [Jacobian] computed for {len(jac)} points")
     return jac
 
 def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img=0):
     """
     Batch correction using per-point Jacobian + damped Gauss-Newton (LM).
-    Enforces full detect+match before starting (lock_batch).
 
-    Features:
-    - Jacobian computed using central differences (+1/-1 steps)
-    - Jacobian recomputed every 10 iterations
-    - Early stopping for individual points when error <= 0.3px
-    - Converged points are still rendered but excluded from matching and Jacobian calculation
+    Only processes points that have a detected dot within DETECTION_MATCH_THRESHOLD of target.
+    Points without matching detection are considered missing and skipped.
     """
     # ===== Tunables =====
     MAX_ITER = MAX_ITERATIONS
-    MAX_STEP = 3.0          # LCD px/iter
-    LAMBDA = 8.0            # LM damping (bigger => safer, smaller => faster)
-    ALPHA = 0.3             # step scale
-    LOCK_RADIUS = 20
+    MAX_STEP = 3.0
+    LAMBDA = 8.0
+    ALPHA = 0.3
     SLEEP_S = 0.08
     PROBE_STEP = 1.0
-    JACOBIAN_RECOMPUTE_INTERVAL = 10  # Recompute Jacobian every N iterations
-    EARLY_STOP_THRESHOLD = 0.3        # Stop updating point when error <= this value
+    JACOBIAN_RECOMPUTE_INTERVAL = 10
+    EARLY_STOP_THRESHOLD = 0.3
 
     idx_list = [idx for idx, *_ in batch]
 
-    # init positions
+    # Init positions
     proj_positions = {}
     target_positions = {}
     last_detected = {}
@@ -741,44 +700,49 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
         target_positions[idx] = (float(ox), float(oy))
         last_detected[idx] = (float(ox), float(oy))
 
-    # Track active (still optimizing) and converged points
-    active_indices = set(idx_list)
-    converged_positions = {}  # idx -> (px, py) for converged points
+    # ---- Initial detection: find which points have detectable dots near target ----
+    frame0, det0, asg0 = lock_batch(camera, display_mgr, batch, proj_positions, target_positions,
+                                    selected_img=selected_img, max_tries=3, sleep_s=SLEEP_S)
 
-    # ---- Pre-lock: must full match ----
-    # First attempt with large radius since initial positions may be far from targets
-    INITIAL_LOCK_RADIUS = 100
-    frame0, det0, asg0 = lock_batch(camera, display_mgr, batch, proj_positions, last_detected,
-                                    selected_img=selected_img, max_tries=5,
-                                    radius_seq=(INITIAL_LOCK_RADIUS,), sleep_s=SLEEP_S)
-    if frame0 is None:
-        print("  [Batch] lock failed: cannot detect+match all points. Consider splitting this batch.")
-        for idx in proj_positions:
-            all_corrected[idx] = (proj_positions[idx][0], proj_positions[idx][1])
+    if frame0 is None or len(asg0) == 0:
+        print("  [Batch] No points matched within threshold. All considered missing.")
         return 0, None, []
 
-    # Update last_detected with actual detected positions
-    for idx in idx_list:
+    # Only keep matched points - unmatched are missing
+    matched_indices = set(asg0.keys())
+    missing_indices = set(idx_list) - matched_indices
+
+    if len(missing_indices) > 0:
+        print(f"  [Batch] {len(missing_indices)} points missing (no detection within {DETECTION_MATCH_THRESHOLD}px of target)")
+
+    # Update last_detected for matched points
+    for idx in matched_indices:
         j = asg0[idx]
         last_detected[idx] = (float(det0[j][0]), float(det0[j][1]))
 
-    # ---- Per-point Jacobian estimation (at batch start) ----
-    print("  [Batch] Computing initial Jacobian with central differences...")
+    active_indices = set(matched_indices)
+    converged_positions = {}
+
+    if len(active_indices) == 0:
+        print("  [Batch] No active points to optimize.")
+        return 0, None, []
+
+    # ---- Jacobian estimation ----
+    print(f"  [Batch] Computing Jacobian for {len(active_indices)} matched points...")
     jac = compute_batch_jacobians(camera, display_mgr, list(active_indices), proj_positions, last_detected,
                                   converged_positions, selected_img=selected_img, probe_step=PROBE_STEP,
-                                  lock_radius=LOCK_RADIUS, sleep_s=SLEEP_S)
+                                  lock_radius=DETECTION_MATCH_THRESHOLD, sleep_s=SLEEP_S)
     if jac is None or len(jac) == 0:
-        print("  [Batch] Jacobian estimation failed. Split batch or increase separation.")
-        for idx in proj_positions:
+        print("  [Batch] Jacobian estimation failed.")
+        for idx in matched_indices:
             all_corrected[idx] = (proj_positions[idx][0], proj_positions[idx][1])
         return 0, None, []
 
     final_frame = frame0.copy()
     final_errors = []
 
-    # Helper function to render and detect only active points
-    def render_and_detect_active():
-        # Render all points: converged (fixed) + active (current positions)
+    def render_matched_points():
+        """Only render points that are matched (active or converged)."""
         pts = []
         for idx, (px, py) in converged_positions.items():
             pts.append((px, py))
@@ -788,39 +752,35 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
         time.sleep(SLEEP_S)
         return camera.get_frame(timeout=300)
 
-    # ---- Optimize ----
+    # ---- Optimization loop ----
     for it in range(MAX_ITER):
-        # Check if all points have converged
         if len(active_indices) == 0:
             print(f"    All points converged at iter {it+1}")
             break
 
-        # Recompute Jacobian every JACOBIAN_RECOMPUTE_INTERVAL iterations
-        if it > 0 and it % JACOBIAN_RECOMPUTE_INTERVAL == 0 and len(active_indices) > 0:
-            print(f"  [Batch] Recomputing Jacobian at iteration {it+1} for {len(active_indices)} active points...")
+        # Recompute Jacobian periodically
+        if it > 0 and it % JACOBIAN_RECOMPUTE_INTERVAL == 0:
+            print(f"  [Batch] Recomputing Jacobian at iter {it+1}...")
             new_jac = compute_batch_jacobians(camera, display_mgr, list(active_indices), proj_positions, last_detected,
                                               converged_positions, selected_img=selected_img, probe_step=PROBE_STEP,
                                               lock_radius=LOCK_RADIUS, sleep_s=SLEEP_S)
             if new_jac is not None and len(new_jac) > 0:
                 jac.update(new_jac)
-                print(f"  [Batch] Jacobian recomputed for {len(new_jac)} points")
 
-        # Render and capture
-        frame = render_and_detect_active()
+        frame = render_matched_points()
         if frame is None:
-            print(f"  [Batch] frame capture failed at iter {it+1}.")
+            print(f"  [Batch] Frame capture failed at iter {it+1}.")
             break
 
         detected = detect_all_points_in_image(frame)
         if len(detected) == 0:
-            print(f"  [Batch] no points detected at iter {it+1}.")
             continue
 
-        # Match only active points
-        assignment, _, _ = _assign_one_to_one(list(active_indices), detected, last_detected, radius=LOCK_RADIUS)
+        # Match to target positions within threshold
+        active_targets = {idx: target_positions[idx] for idx in active_indices}
+        assignment = match_detected_to_targets(detected, active_targets, DETECTION_MATCH_THRESHOLD)
 
         if len(assignment) == 0:
-            print(f"  [Batch] no matches at iter {it+1}.")
             continue
 
         final_frame = frame.copy()
@@ -836,7 +796,6 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
             dx_cam, dy_cam = float(detected[j][0]), float(detected[j][1])
             tx, ty = target_positions[idx]
 
-            # Update last_detected
             last_detected[idx] = (dx_cam, dy_cam)
 
             e = np.array([tx - dx_cam, ty - dy_cam], dtype=np.float32)
@@ -845,19 +804,15 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
 
             errs_this_iter.append((idx, dx_cam, dy_cam, tx, ty, float(e[0]), float(e[1]), err_dist))
 
-            # Early stopping: if error <= threshold, mark as converged
             if err_dist <= EARLY_STOP_THRESHOLD:
                 newly_converged.append(idx)
                 converged_positions[idx] = (proj_positions[idx][0], proj_positions[idx][1])
                 continue
 
-            # Skip update if no Jacobian available
             if idx not in jac:
                 continue
 
             J = jac[idx]
-
-            # LM / damped Gauss-Newton: delta = (J^T J + λI)^-1 J^T e
             JTJ = J.T @ J
             A = JTJ + (LAMBDA * np.eye(2, dtype=np.float32))
             b = J.T @ e
@@ -866,32 +821,30 @@ def correct_batch_points(camera, display_mgr, batch, all_corrected, selected_img
             except np.linalg.LinAlgError:
                 continue
 
-            # scale + clamp in LCD space
             step_x = float(np.clip(ALPHA * delta[0], -MAX_STEP, MAX_STEP))
             step_y = float(np.clip(ALPHA * delta[1], -MAX_STEP, MAX_STEP))
             proj_positions[idx][0] = float(np.clip(proj_positions[idx][0] + step_x, 0.0, LCD_WINDOW_WIDTH - 1.0))
             proj_positions[idx][1] = float(np.clip(proj_positions[idx][1] + step_y, 0.0, LCD_WINDOW_HEIGHT - 1.0))
 
-        # Remove newly converged points from active set
         for idx in newly_converged:
             active_indices.discard(idx)
             if idx in jac:
                 del jac[idx]
 
         if len(newly_converged) > 0:
-            print(f"    {len(newly_converged)} points converged (err <= {EARLY_STOP_THRESHOLD}px), {len(active_indices)} still active")
+            print(f"    {len(newly_converged)} points converged, {len(active_indices)} still active")
 
         final_errors = errs_this_iter
 
         if (it % 5) == 0:
-            print(f"  iter {it+1:3d}: active={len(active_indices)}/{len(batch)}, max_err={max_err:.3f}")
+            print(f"  iter {it+1:3d}: active={len(active_indices)}/{len(matched_indices)}, max_err={max_err:.3f}")
 
         if max_err < CONVERGENCE_THRESHOLD and len(active_indices) > 0:
             print(f"    Batch converged at iter {it+1}, max_err={max_err:.3f}px")
             break
 
-    # Store corrected positions (both active and converged)
-    for idx in idx_list:
+    # Store corrected positions only for matched points
+    for idx in matched_indices:
         if idx in converged_positions:
             all_corrected[idx] = converged_positions[idx]
         else:
@@ -949,94 +902,6 @@ def visualize_error_vectors(frame, errors, batch_num, total_batches):
                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
 
     return vis_image
-
-
-def correct_single_point(camera, display_mgr, idx, target_x, target_y, initial_proj_x, initial_proj_y, selected_img=0):
-    """Correct a single point using iterative camera feedback with PI control.
-
-    Accounts for 90-degree clockwise rotation of LCD image.
-    """
-    # PI controller parameters
-    KP = 0.5  # Proportional gain
-    KI = 0.1  # Integral gain
-    MAX_INTEGRAL = 10.0  # Anti-windup limit
-
-    screen_width = SCREEN_BOTTOM_RIGHT_X - SCREEN_TOP_LEFT_X
-    screen_height = SCREEN_BOTTOM_RIGHT_Y - SCREEN_TOP_LEFT_Y
-
-    # Scale factors accounting for 90-degree clockwise rotation
-    scale_cam_y_to_lcd_x = LCD_WINDOW_WIDTH / screen_height
-    scale_cam_x_to_lcd_y = LCD_WINDOW_HEIGHT / screen_width
-
-    proj_x = float(initial_proj_x)
-    proj_y = float(initial_proj_y)
-    last_detected_x = float(target_x)
-    last_detected_y = float(target_y)
-
-    # Integral error accumulator
-    integral_x = 0.0
-    integral_y = 0.0
-
-    for iteration in range(MAX_ITERATIONS):
-        display_mgr.render_points([(proj_x, proj_y)], selected_img)
-        time.sleep(0.10)
-
-        frame = camera.get_frame(timeout=300)
-        if frame is None:
-            continue
-
-        detected_points = detect_all_points_in_image(frame, threshold=50, min_area=15, max_area=400)
-        if len(detected_points) == 0:
-            continue
-
-        # Find nearest detected point to last known position
-        detected_array = np.array(detected_points)
-        distances = np.sqrt((detected_array[:, 0] - last_detected_x)**2 +
-                           (detected_array[:, 1] - last_detected_y)**2)
-        min_idx = np.argmin(distances)
-        min_dist = distances[min_idx]
-
-        search_radius = 200 if iteration < 10 else 100
-        if min_dist > search_radius:
-            continue
-
-        detected_x, detected_y = detected_points[min_idx]
-        last_detected_x = detected_x
-        last_detected_y = detected_y
-
-        # Calculate error in camera coordinates
-        error_cam_x = target_x - detected_x
-        error_cam_y = target_y - detected_y
-        error_dist = np.sqrt(error_cam_x**2 + error_cam_y**2)
-
-        # Convert camera error to LCD delta (accounting for 90-degree CW rotation)
-        delta_lcd_x = error_cam_y * scale_cam_y_to_lcd_x
-        delta_lcd_y = error_cam_x * scale_cam_x_to_lcd_y
-
-        # Update integral with anti-windup
-        integral_x += delta_lcd_x
-        integral_y += delta_lcd_y
-        integral_x = np.clip(integral_x, -MAX_INTEGRAL, MAX_INTEGRAL)
-        integral_y = np.clip(integral_y, -MAX_INTEGRAL, MAX_INTEGRAL)
-
-        # PI control
-        total_delta_x = KP * delta_lcd_x + KI * integral_x
-        total_delta_y = KP * delta_lcd_y + KI * integral_y
-
-        new_proj_x = proj_x + total_delta_x
-        new_proj_y = proj_y + total_delta_y
-        new_proj_x = np.clip(new_proj_x, 0.0, float(LCD_WINDOW_WIDTH - 1))
-        new_proj_y = np.clip(new_proj_y, 0.0, float(LCD_WINDOW_HEIGHT - 1))
-
-        proj_x = new_proj_x
-        proj_y = new_proj_y
-
-        # Converge based on error distance
-        if error_dist < CONVERGENCE_THRESHOLD:
-            print(f"    Converged at iteration {iteration+1}, error={error_dist:.2f}px")
-            break
-
-    return proj_x, proj_y
 
 
 # ============== Output Functions ==============
