@@ -1,0 +1,15 @@
+{
+    "exposure_time": 10000.0,
+    "gain": 0.0,
+    "gamma": 2.2,
+    "gamma_enable": false,
+    "trigger": {
+        "enable": false,
+        "source": 0,
+        "edge": "falling"
+    },
+    "preview": {
+        "width": 1280,
+        "height": 1024
+    }
+}

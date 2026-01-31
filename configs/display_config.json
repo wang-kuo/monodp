@@ -1,0 +1,15 @@
+{
+    "display_id": 1,
+    "image_size": {
+        "width": 765,
+        "height": 640
+    },
+    "image_positions": {
+        "img1": {"center_x": 885, "center_y": 385},
+        "img2": {"center_x": 885, "center_y": 1235},
+        "img3": {"center_x": 1745, "center_y": 385},
+        "img4": {"center_x": 1745, "center_y": 1235}
+    },
+    "grid_size": 50,
+    "fullscreen": true
+}
